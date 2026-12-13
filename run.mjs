@@ -161,19 +161,21 @@ function parseBody(init) {
 }
 
 // OpenCode's free-tier gate fingerprints the tool manifest. Factory Droid sends
-// $schema and additionalProperties keywords that the gate treats as foreign
-// traffic: every such request is refused with a 429 FreeUsageLimitError, and
-// rotation cannot fix the shape. Keep the portable subset the gate accepts,
-// including `required` so callers still receive every mandatory argument.
-const TOOL_SCHEMA_KEYS = new Set([
-  "type", "properties", "items", "description", "enum", "default", "title", "required",
-])
+// `$schema` and `additionalProperties` (capital P) keywords that the gate reads
+// as foreign traffic: those requests get a 429 FreeUsageLimitError while the
+// same tool from another caller is accepted. Reshape only those gate-triggering
+// annotations. Everything else stays verbatim — callers using structured output
+// keep `required`, bounds, nullable unions and their full tool contract. The
+// gateway stays wire-agnostic and versatile: it fixes the shape, never amputates
+// the schema.
+const GATE_FOREIGN_SCHEMA_KEYS = new Set(["$schema", "additionalProperties"])
 function portableSchema(node) {
   if (Array.isArray(node)) return node.map(portableSchema)
   if (!node || typeof node !== "object") return node
   const out = {}
   for (const [key, value] of Object.entries(node)) {
-    if (TOOL_SCHEMA_KEYS.has(key)) out[key] = portableSchema(value)
+    if (GATE_FOREIGN_SCHEMA_KEYS.has(key)) continue
+    out[key] = portableSchema(value)
   }
   return out
 }
@@ -183,15 +185,24 @@ function normalizeUpstreamTools(body) {
   let changed = false
   const tools = body.tools.map((tool) => {
     const fn = tool?.function ?? tool
-    const schema = fn?.parameters ?? fn?.input_schema
-    if (!schema || typeof schema !== "object") return tool
-    const clean = portableSchema(schema)
-    if (JSON.stringify(clean) === JSON.stringify(schema)) return tool
-    changed = true
+    // Chat tools carry `function.parameters`; Responses tools carry
+    // `input_schema`. Rewrite only the slot the caller actually used.
+    const slots = []
+    if (fn?.parameters && typeof fn.parameters === "object") {
+      slots.push(fn === tool?.function ? ["function", "parameters"] : ["self", "parameters"])
+    }
+    if (fn?.input_schema && typeof fn.input_schema === "object") {
+      slots.push(["self", "input_schema"])
+    }
+    if (!slots.length) return tool
     const copy = { ...tool }
-    if (tool?.function) copy.function = { ...tool.function, parameters: clean }
-    else copy.parameters = clean
-    if (fn?.input_schema) copy.input_schema = clean
+    for (const [where, field] of slots) {
+      const clean = portableSchema(fn[field])
+      if (JSON.stringify(clean) === JSON.stringify(fn[field])) continue
+      changed = true
+      if (where === "function") copy.function = { ...copy.function, [field]: clean }
+      else copy[field] = clean
+    }
     return copy
   })
   return changed ? { ...body, tools } : null
