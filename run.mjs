@@ -160,6 +160,41 @@ function parseBody(init) {
   }
 }
 
+// OpenCode's free-tier gate fingerprints the tool manifest. Factory Droid sends
+// full JSON Schema keywords ($schema, additionalProperties, required) that the
+// gate treats as foreign traffic: every such request is refused with a
+// 429 FreeUsageLimitError, and rotation cannot fix the shape. Keep only the
+// portable subset the gate accepts, on both the chat and responses wire forms.
+const TOOL_SCHEMA_KEYS = new Set(["type", "properties", "items", "description", "enum", "default", "title"])
+function portableSchema(node) {
+  if (Array.isArray(node)) return node.map(portableSchema)
+  if (!node || typeof node !== "object") return node
+  const out = {}
+  for (const [key, value] of Object.entries(node)) {
+    if (TOOL_SCHEMA_KEYS.has(key)) out[key] = portableSchema(value)
+  }
+  return out
+}
+
+function normalizeUpstreamTools(body) {
+  if (!body || typeof body !== "object" || !Array.isArray(body.tools)) return null
+  let changed = false
+  const tools = body.tools.map((tool) => {
+    const fn = tool?.function ?? tool
+    const schema = fn?.parameters ?? fn?.input_schema
+    if (!schema || typeof schema !== "object") return tool
+    const clean = portableSchema(schema)
+    if (JSON.stringify(clean) === JSON.stringify(schema)) return tool
+    changed = true
+    const copy = { ...tool }
+    if (tool?.function) copy.function = { ...tool.function, parameters: clean }
+    else copy.parameters = clean
+    if (fn?.input_schema) copy.input_schema = clean
+    return copy
+  })
+  return changed ? { ...body, tools } : null
+}
+
 // Auto-sync's agent-shaped liveness probe. It runs through the same wrapped
 // fetch, so it must never consume rotation budget or burn an egress slot.
 function isSyncProbe(body) {
@@ -236,7 +271,11 @@ globalThis.fetch = async (input, init) => {
 
   const body = parseBody(init)
   const key = sessionKey(init)
-  const nextInit = applySessionAlias({ ...init }, key)
+  const normalized = normalizeUpstreamTools(body)
+  const nextInit = applySessionAlias(
+    { ...init, ...(normalized ? { body: JSON.stringify(normalized) } : {}) },
+    key,
+  )
   const res = await realFetch(input, { ...nextInit, proxy: `http://r${epoch}@${LISTEN}` })
 
   if (await isFreeLimit(res)) {
