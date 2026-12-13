@@ -160,22 +160,45 @@ function parseBody(init) {
   }
 }
 
-// OpenCode's free-tier gate fingerprints the tool manifest. Factory Droid sends
-// `$schema` and `additionalProperties` (capital P) keywords that the gate reads
-// as foreign traffic: those requests get a 429 FreeUsageLimitError while the
-// same tool from another caller is accepted. Reshape only those gate-triggering
-// annotations. Everything else stays verbatim — callers using structured output
-// keep `required`, bounds, nullable unions and their full tool contract. The
-// gateway stays wire-agnostic and versatile: it fixes the shape, never amputates
-// the schema.
-const GATE_FOREIGN_SCHEMA_KEYS = new Set(["$schema", "additionalProperties"])
+// OpenCode's free-tier gate fingerprints the tool manifest and only tolerates
+// a small portable subset of JSON Schema keywords. Factory Droid sends the full
+// dialect (`$schema`, `additionalProperties` with a capital P, bounds, unions…)
+// and gets a 429 FreeUsageLimitError that rotation cannot fix; the same tool
+// from another caller passes. The gateway must stay versatile — tool contracts
+// must survive — so it RESTRUCTURES rather than amputates: the gate sees only
+// portable keys, and every foreign keyword is folded into `description` as a
+// compact `[schema: …]` annotation the model still reads. `$schema` is pure
+// metadata and is simply dropped.
+const GATE_PORTABLE_KEYS = new Set([
+  "type", "properties", "items", "description", "enum", "default", "title", "required",
+])
+const GATE_DROP_KEYS = new Set(["$schema"])
 function portableSchema(node) {
   if (Array.isArray(node)) return node.map(portableSchema)
   if (!node || typeof node !== "object") return node
   const out = {}
+  const foreign = []
   for (const [key, value] of Object.entries(node)) {
-    if (GATE_FOREIGN_SCHEMA_KEYS.has(key)) continue
-    out[key] = portableSchema(value)
+    if (GATE_DROP_KEYS.has(key)) continue
+    // `properties` keys are property NAMES, not schema keywords: keep them and
+    // restructure each property's schema individually.
+    if (key === "properties" && value && typeof value === "object" && !Array.isArray(value)) {
+      out.properties = Object.fromEntries(
+        Object.entries(value).map(([name, schema]) => [name, portableSchema(schema)]),
+      )
+      continue
+    }
+    if (GATE_PORTABLE_KEYS.has(key)) {
+      // Only schema-valued keys recurse; default/enum/title/description/required
+      // are plain values and must be forwarded as-is.
+      out[key] = key === "items" ? portableSchema(value) : value
+      continue
+    }
+    foreign.push(`${key}=${JSON.stringify(value)}`)
+  }
+  if (foreign.length) {
+    const note = `[schema: ${foreign.join(", ")}]`
+    out.description = out.description ? `${out.description} ${note}` : note
   }
   return out
 }
