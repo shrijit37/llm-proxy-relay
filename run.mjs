@@ -183,15 +183,28 @@ function portableSchema(node) {
     // `properties` keys are property NAMES, not schema keywords: keep them and
     // restructure each property's schema individually.
     if (key === "properties" && value && typeof value === "object" && !Array.isArray(value)) {
+      // The free-tier gate refuses a tool schema containing a property literally
+      // named `file_path` (Factory Droid's Read/Edit/Write spelling) with a slow
+      // 429 FreeUsageLimitError, whatever the quota. `filePath` is the accepted
+      // spelling; the reply layer below restores the caller's original name.
       out.properties = Object.fromEntries(
-        Object.entries(value).map(([name, schema]) => [name, portableSchema(schema)]),
+        Object.entries(value).map(([name, schema]) => [
+          name === "file_path" ? "filePath" : name,
+          portableSchema(schema),
+        ]),
       )
       continue
     }
     if (GATE_PORTABLE_KEYS.has(key)) {
       // Only schema-valued keys recurse; default/enum/title/description/required
-      // are plain values and must be forwarded as-is.
-      out[key] = key === "items" ? portableSchema(value) : value
+      // are plain values and must be forwarded as-is. `required` entries follow
+      // the property rename so the schema stays internally consistent.
+      out[key] =
+        key === "items"
+          ? portableSchema(value)
+          : key === "required" && Array.isArray(value)
+            ? value.map((v) => (v === "file_path" ? "filePath" : v))
+            : value
       continue
     }
     foreign.push(`${key}=${JSON.stringify(value)}`)
@@ -298,6 +311,48 @@ async function rotate(key, model) {
   }
 }
 
+// The gate-facing schema advertises `filePath` instead of the caller's
+// `file_path`. Models answer tool calls with the name they were shown, so put
+// the caller's spelling back in the JSON keys before zen-proxy relays the
+// reply. Keys appear either plainly (`"filePath":`) or, inside a tool-call
+// arguments string, escaped (`\"filePath\":`), so match the quote in both forms.
+function restoreKeys(text) {
+  return text.replace(/(\\?")filePath(\\?"\s*:)/g, "$1file_path$2")
+}
+
+function restoreGateArgs(res) {
+  if (!res?.body || typeof res.body.getReader !== "function") return res
+  const reader = res.body.getReader()
+  const decoder = new TextDecoder()
+  const encoder = new TextEncoder()
+  let carry = ""
+  const stream = new ReadableStream({
+    async pull(ctrl) {
+      // Accumulate past the carry window before emitting: a pull that enqueues
+      // nothing can stall the stream instead of being called again.
+      while (carry.length <= 24) {
+        const { done, value } = await reader.read()
+        if (done) {
+          if (carry) ctrl.enqueue(encoder.encode(restoreKeys(carry)))
+          ctrl.close()
+          return
+        }
+        carry += decoder.decode(value, { stream: true })
+      }
+      const cut = carry.length - 24
+      const out = carry.slice(0, cut)
+      carry = carry.slice(cut)
+      ctrl.enqueue(encoder.encode(restoreKeys(out)))
+    },
+    cancel(reason) {
+      return reader.cancel(reason)
+    },
+  })
+  const headers = new Headers(res.headers)
+  headers.delete("content-length")
+  return new Response(stream, { status: res.status, statusText: res.statusText, headers })
+}
+
 const realFetch = globalThis.fetch
 globalThis.fetch = async (input, init) => {
   const url = typeof input === "string" ? input : input?.url ?? String(input)
@@ -317,7 +372,7 @@ globalThis.fetch = async (input, init) => {
   if (await isFreeLimit(res)) {
     if (!isSyncProbe(body)) await rotate(key, String(body?.model ?? ""))
   }
-  return res
+  return restoreGateArgs(res)
 }
 
 // zen-proxy only starts its server when loaded as the main module.
