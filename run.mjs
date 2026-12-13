@@ -161,11 +161,13 @@ function parseBody(init) {
 }
 
 // OpenCode's free-tier gate fingerprints the tool manifest. Factory Droid sends
-// full JSON Schema keywords ($schema, additionalProperties, required) that the
-// gate treats as foreign traffic: every such request is refused with a
-// 429 FreeUsageLimitError, and rotation cannot fix the shape. Keep only the
-// portable subset the gate accepts, on both the chat and responses wire forms.
-const TOOL_SCHEMA_KEYS = new Set(["type", "properties", "items", "description", "enum", "default", "title"])
+// $schema and additionalProperties keywords that the gate treats as foreign
+// traffic: every such request is refused with a 429 FreeUsageLimitError, and
+// rotation cannot fix the shape. Keep the portable subset the gate accepts,
+// including `required` so callers still receive every mandatory argument.
+const TOOL_SCHEMA_KEYS = new Set([
+  "type", "properties", "items", "description", "enum", "default", "title", "required",
+])
 function portableSchema(node) {
   if (Array.isArray(node)) return node.map(portableSchema)
   if (!node || typeof node !== "object") return node
